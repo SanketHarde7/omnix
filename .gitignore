@@ -1,2 +1,8 @@
 node_modules/
 dist/
+web/dist/
+*.db
+*.db-wal
+*.db-shm
+*.tsbuildinfo
+graph.json

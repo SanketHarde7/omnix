@@ -1,4 +1,4 @@
-import { processOrder, type OrderItem } from "./orders.js";
+import { applyDiscount, processOrder, type OrderItem } from "./orders.js";
 import { printReport } from "./report.js";
 
 function main(): void {
@@ -12,3 +12,7 @@ function main(): void {
 }
 
 main();
+
+queueMicrotask(() => {
+  applyDiscount(100, 15);
+});

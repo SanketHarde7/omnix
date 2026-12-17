@@ -10,7 +10,11 @@ function format(summary: OrderSummary): string {
   ].join("\n");
 }
 
+export function logLine(line: string): void {
+  console.log(line);
+}
+
 export function printReport(summary: OrderSummary): void {
-  const output = format(summary);
-  console.log(output);
+  const lines = format(summary).split("\n");
+  lines.forEach(logLine);
 }
