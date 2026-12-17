@@ -16,6 +16,7 @@ export interface AggEdge {
   from: string;
   to: string;
   count: number;
+  kind?: EdgeKind | "mixed";
 }
 
 export interface LevelResponse {
@@ -29,6 +30,7 @@ export interface ChildrenResponse extends LevelResponse {
 }
 
 export interface NodeDetailsResponse extends GraphNode {
+  ancestors: GraphNode[];
   truncated: boolean;
 }
 
@@ -48,10 +50,20 @@ export interface NeighborsResponse {
   truncated: boolean;
 }
 
+export interface SearchResultItem {
+  node: GraphNode;
+  ancestors: GraphNode[];
+}
+
+export interface SearchResponse {
+  results: SearchResultItem[];
+  truncated: boolean;
+}
+
 export interface RenderEdge {
   id: string;
   from: string;
   to: string;
   kind: "agg" | EdgeKind;
-  label?: string;
+  count: number;
 }

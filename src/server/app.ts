@@ -7,23 +7,38 @@ import {
   getNeighbors,
   getNodeDetails,
   getRoots,
+  searchNodes,
 } from "../storage/queries.js";
 
 const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 1000;
 
-function parseLimitOffset(req: Request): { limit: number; offset: number } {
+function parseLimitOffset(
+  req: Request,
+  defaultLimit = DEFAULT_LIMIT,
+): { limit: number; offset: number } {
   const rawLimit = Number(req.query.limit);
   const rawOffset = Number(req.query.offset);
 
   const limit =
     Number.isFinite(rawLimit) && rawLimit >= 1
       ? Math.min(MAX_LIMIT, Math.floor(rawLimit))
-      : DEFAULT_LIMIT;
+      : defaultLimit;
   const offset =
     Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
 
   return { limit, offset };
+}
+
+function parseIdList(raw: unknown): string[] {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 400);
 }
 
 function getParamId(req: Request): string {
@@ -48,14 +63,18 @@ export function createApp(
 
   app.get("/api/roots", (req: Request, res: Response) => {
     const { limit, offset } = parseLimitOffset(req);
-    const result = getRoots(db, limit, offset);
+    const peerIds = parseIdList(req.query.visible ?? req.query.peers);
+    const expandedIds = parseIdList(req.query.expanded);
+    const result = getRoots(db, limit, offset, peerIds, expandedIds);
     res.json(result);
   });
 
   app.get("/api/children/:id", (req: Request, res: Response) => {
     const id = getParamId(req);
     const { limit, offset } = parseLimitOffset(req);
-    const result = getChildren(db, id, limit, offset);
+    const peerIds = parseIdList(req.query.visible ?? req.query.peers);
+    const expandedIds = parseIdList(req.query.expanded);
+    const result = getChildren(db, id, limit, offset, peerIds, expandedIds);
     if (!result) {
       res.status(404).json({ error: `Node not found: ${id}` });
       return;
@@ -109,6 +128,13 @@ export function createApp(
       callees: callees.neighbors,
       truncated: callers.truncated || callees.truncated,
     });
+  });
+
+  app.get("/api/search", (req: Request, res: Response) => {
+    const q = typeof req.query.q === "string" ? req.query.q : "";
+    const { limit } = parseLimitOffset(req, 50);
+    const result = searchNodes(db, q, limit);
+    res.json(result);
   });
 
   const webDistDir = options?.webDistDir;

@@ -1,7 +1,12 @@
 import path from "node:path";
 import type Database from "better-sqlite3";
 import type { Graph, GraphNode } from "../core/types.js";
-import { createIndexes, openDatabase, resetSchema } from "./db.js";
+import {
+  createIndexes,
+  openDatabase,
+  rebuildSearchIndex,
+  resetSchema,
+} from "./db.js";
 
 function withFolders(rawNodes: readonly GraphNode[]): GraphNode[] {
   const folderNodes = new Map<string, GraphNode>();
@@ -49,27 +54,31 @@ function withFolders(rawNodes: readonly GraphNode[]): GraphNode[] {
 
 export function buildAggregatedEdges(db: Database.Database): void {
   db.exec(`
+    DROP INDEX IF EXISTS idx_agg_edges_to_id;
     DELETE FROM agg_edges;
     DROP TABLE IF EXISTS temp._anc;
+    DROP TABLE IF EXISTS temp._cont_base;
 
     CREATE TEMP TABLE _anc (
       node_id TEXT NOT NULL,
       anc_id TEXT NOT NULL,
-      anc_parent TEXT NOT NULL
+      anc_parent TEXT NOT NULL,
+      anc_kind TEXT NOT NULL
     );
 
-    WITH RECURSIVE anc(node_id, anc_id, anc_parent) AS (
-      SELECT id, id, parent_id FROM nodes
+    WITH RECURSIVE anc(node_id, anc_id, anc_parent, anc_kind) AS (
+      SELECT id, id, parent_id, kind FROM nodes
       UNION ALL
-      SELECT a.node_id, n.id, n.parent_id
+      SELECT a.node_id, n.id, n.parent_id, n.kind
       FROM anc a
       JOIN nodes n ON n.id = a.anc_parent
     )
-    INSERT INTO _anc(node_id, anc_id, anc_parent)
-    SELECT node_id, anc_id, COALESCE(anc_parent, '') FROM anc;
+    INSERT INTO _anc(node_id, anc_id, anc_parent, anc_kind)
+    SELECT node_id, anc_id, COALESCE(anc_parent, ''), anc_kind FROM anc;
 
     CREATE INDEX temp._idx_anc_node ON _anc(node_id, anc_parent, anc_id);
 
+    -- 1. Same-parent sibling edges across all node kinds (including function -> function)
     INSERT INTO agg_edges(from_id, to_id, count)
     SELECT af.anc_id, at.anc_id, COUNT(*)
     FROM edges e
@@ -79,7 +88,31 @@ export function buildAggregatedEdges(db: Database.Database): void {
       AND af.anc_parent = at.anc_parent
     GROUP BY af.anc_id, at.anc_id;
 
+    -- 2. Collapse every edge to its immediate container first so cross-level container aggregation stays compact
+    CREATE TEMP TABLE _cont_base AS
+    SELECT
+      CASE WHEN nf.kind IN ('folder','module','class') THEN nf.id ELSE nf.parent_id END AS from_c,
+      CASE WHEN nt.kind IN ('folder','module','class') THEN nt.id ELSE nt.parent_id END AS to_c,
+      COUNT(*) AS cnt
+    FROM edges e
+    JOIN nodes nf ON nf.id = e.from_id
+    JOIN nodes nt ON nt.id = e.to_id
+    WHERE from_c IS NOT NULL AND to_c IS NOT NULL
+    GROUP BY from_c, to_c;
+
+    -- 3. Cross-level container-to-container edges across different parents
+    INSERT INTO agg_edges(from_id, to_id, count)
+    SELECT af.anc_id, at.anc_id, SUM(b.cnt)
+    FROM _cont_base b
+    JOIN _anc af ON af.node_id = b.from_c
+    JOIN _anc at ON at.node_id = b.to_c
+    WHERE af.anc_id != at.anc_id
+      AND af.anc_parent != at.anc_parent
+    GROUP BY af.anc_id, at.anc_id;
+
+    DROP TABLE temp._cont_base;
     DROP TABLE temp._anc;
+    CREATE INDEX idx_agg_edges_to_id ON agg_edges(to_id);
   `);
 }
 
@@ -124,6 +157,7 @@ export function ingestGraph(db: Database.Database, graph: Graph): {
 
   writeAll();
   createIndexes(db);
+  rebuildSearchIndex(db);
   buildAggregatedEdges(db);
 
   const aggRow = db

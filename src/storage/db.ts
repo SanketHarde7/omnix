@@ -19,6 +19,7 @@ export function openDatabase(
 
 export function resetSchema(db: Database.Database): void {
   db.exec(`
+    DROP TABLE IF EXISTS nodes_fts;
     DROP TABLE IF EXISTS agg_edges;
     DROP TABLE IF EXISTS edges;
     DROP TABLE IF EXISTS nodes;
@@ -46,14 +47,27 @@ export function resetSchema(db: Database.Database): void {
       count INTEGER NOT NULL,
       PRIMARY KEY (from_id, to_id)
     );
+
+    CREATE VIRTUAL TABLE nodes_fts USING fts5(
+      name,
+      content='nodes',
+      content_rowid='rowid',
+      tokenize='trigram'
+    );
   `);
 }
 
 export function createIndexes(db: Database.Database): void {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_nodes_parent_id ON nodes(parent_id, kind, name, id);
-    CREATE INDEX IF NOT EXISTS idx_edges_from_id ON edges(from_id);
-    CREATE INDEX IF NOT EXISTS idx_edges_to_id ON edges(to_id);
+    CREATE INDEX IF NOT EXISTS idx_nodes_id_parent ON nodes(id, parent_id);
+    CREATE INDEX IF NOT EXISTS idx_nodes_name_nocase ON nodes(name COLLATE NOCASE, kind, id);
+    CREATE INDEX IF NOT EXISTS idx_edges_from_id ON edges(from_id, to_id, kind);
+    CREATE INDEX IF NOT EXISTS idx_edges_to_id ON edges(to_id, from_id, kind);
     CREATE INDEX IF NOT EXISTS idx_agg_edges_to_id ON agg_edges(to_id);
   `);
+}
+
+export function rebuildSearchIndex(db: Database.Database): void {
+  db.exec(`INSERT INTO nodes_fts(nodes_fts) VALUES ('rebuild');`);
 }

@@ -11,8 +11,10 @@ export function startServer(
   const webDistDir = path.resolve("web/dist");
   const app = createApp(db, { webDistDir });
 
-  const server = app.listen(port, () => {
-    console.log(`Omnix server listening on http://localhost:${port} (db: ${resolvedDb})`);
+  const server = app.listen(port, "127.0.0.1", () => {
+    console.log(
+      `Omnix server listening on http://127.0.0.1:${port} (db: ${resolvedDb})`,
+    );
   });
 
   const shutdown = (): void => {

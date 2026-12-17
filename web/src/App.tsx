@@ -1,24 +1,37 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronRight,
+  PanelRightOpen,
+  Search,
+} from "lucide-react";
 import {
   fetchChildren,
   fetchNeighbors,
   fetchNode,
   fetchRoots,
 } from "./api";
-import { GraphCanvas } from "./GraphCanvas";
+import { GraphCanvas } from "./components/GraphCanvas";
+import { InspectorPanel } from "./components/InspectorPanel";
+import { displayNodeName } from "./components/NodeKindIcon";
+import { SearchPalette } from "./components/SearchPalette";
+import { SidebarTree, type TreeLevelData } from "./components/SidebarTree";
+import { Badge } from "./components/ui/badge";
+import { Button } from "./components/ui/button";
+import { TooltipProvider } from "./components/ui/tooltip";
 import type {
   AggEdge,
   GraphNode,
   NeighborEntry,
   NodeDetailsResponse,
   RenderEdge,
+  SearchResultItem,
 } from "./types";
 
 const MAX_VISIBLE_NODES = 300;
 const DEFAULT_PAGE_LIMIT = 200;
 const ROOT_KEY = "__root__";
 
-interface LevelState {
+interface GraphLevelState {
   nodes: GraphNode[];
   edges: AggEdge[];
   truncated: boolean;
@@ -31,7 +44,7 @@ interface BreadcrumbItem {
 }
 
 interface NeighborsViewState {
-  center: GraphNode;
+  center: NodeDetailsResponse;
   callers: NeighborEntry[];
   callees: NeighborEntry[];
   truncated: boolean;
@@ -42,34 +55,112 @@ function isContainerKind(kind: GraphNode["kind"]): boolean {
   return kind === "folder" || kind === "module" || kind === "class";
 }
 
-function displayNodeName(node: GraphNode): string {
-  return node.kind === "module"
-    ? (node.file.split("/").pop() ?? node.file)
-    : node.name;
+function collectDescendantIds(
+  parentId: string,
+  levels: Record<string, GraphLevelState>,
+): Set<string> {
+  const result = new Set<string>();
+  const queue = [parentId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const lvl = levels[cur];
+    if (!lvl) {
+      continue;
+    }
+    for (const child of lvl.nodes) {
+      result.add(child.id);
+      if (levels[child.id]) {
+        queue.push(child.id);
+      }
+    }
+  }
+  return result;
 }
 
 export function App() {
+  // Layout & panels
+  const [leftWidth, setLeftWidth] = useState(264);
+  const [rightWidth, setRightWidth] = useState(324);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // Lazy tree state
+  const [treeLevels, setTreeLevels] = useState<Record<string, TreeLevelData>>({});
+  const [treeExpandedIds, setTreeExpandedIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+
+  // Graph state
   const [mode, setMode] = useState<"hierarchy" | "neighbors">("hierarchy");
-  const [levels, setLevels] = useState<Record<string, LevelState>>({});
+  const [graphLevels, setGraphLevels] = useState<
+    Record<string, GraphLevelState>
+  >({});
+  const [graphExpandedIds, setGraphExpandedIds] = useState<string[]>([]);
   const [breadcrumb, setBreadcrumb] = useState<BreadcrumbItem[]>([
     { id: null, name: "Root" },
   ]);
   const [neighborsView, setNeighborsView] =
     useState<NeighborsViewState | null>(null);
+
+  // Selection & inspector
   const [selectedNode, setSelectedNode] =
     useState<NodeDetailsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [inspectorCallers, setInspectorCallers] = useState<NeighborEntry[]>([]);
+  const [inspectorCallees, setInspectorCallees] = useState<NeighborEntry[]>([]);
+  const [neighborsLoading, setNeighborsLoading] = useState(false);
+
+  // Loading & error
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const loadInspectorDetails = useCallback(async (nodeId: string) => {
+    setNeighborsLoading(true);
+    try {
+      const details = await fetchNode(nodeId);
+      setSelectedNode(details);
+
+      if (
+        details.kind === "function" ||
+        details.kind === "method" ||
+        details.kind === "module"
+      ) {
+        const [callersRes, calleesRes] = await Promise.all([
+          fetchNeighbors(nodeId, "callers", 149),
+          fetchNeighbors(nodeId, "callees", 149),
+        ]);
+        setInspectorCallers(callersRes.neighbors);
+        setInspectorCallees(calleesRes.neighbors);
+      } else {
+        setInspectorCallers([]);
+        setInspectorCallees([]);
+      }
+    } catch {
+      // Keep UI responsive even if secondary inspector call fails
+    } finally {
+      setNeighborsLoading(false);
+    }
+  }, []);
 
   const loadRoots = useCallback(async (limit = DEFAULT_PAGE_LIMIT) => {
     setLoading(true);
     setError(null);
+    setTreeLevels((prev) => ({
+      ...prev,
+      [ROOT_KEY]: {
+        nodes: prev[ROOT_KEY]?.nodes ?? [],
+        truncated: prev[ROOT_KEY]?.truncated ?? false,
+        loading: true,
+        limit,
+      },
+    }));
+
     try {
       const data = await fetchRoots(limit);
       setMode("hierarchy");
       setNeighborsView(null);
+      setGraphExpandedIds([]);
       setBreadcrumb([{ id: null, name: "Root" }]);
-      setLevels({
+      setGraphLevels({
         [ROOT_KEY]: {
           nodes: data.nodes,
           edges: data.edges,
@@ -77,8 +168,26 @@ export function App() {
           limit,
         },
       });
+      setTreeLevels((prev) => ({
+        ...prev,
+        [ROOT_KEY]: {
+          nodes: data.nodes,
+          truncated: data.truncated,
+          loading: false,
+          limit,
+        },
+      }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setTreeLevels((prev) => ({
+        ...prev,
+        [ROOT_KEY]: {
+          nodes: prev[ROOT_KEY]?.nodes ?? [],
+          truncated: false,
+          loading: false,
+          limit,
+        },
+      }));
     } finally {
       setLoading(false);
     }
@@ -88,26 +197,57 @@ export function App() {
     void loadRoots(DEFAULT_PAGE_LIMIT);
   }, [loadRoots]);
 
+  const computeTerminalIds = useCallback(
+    (
+      levels: Record<string, GraphLevelState>,
+      expandedList: readonly string[],
+    ): string[] => {
+      const expSet = new Set(expandedList);
+      const ids: string[] = [];
+      for (const lvl of Object.values(levels)) {
+        for (const n of lvl.nodes) {
+          if (!expSet.has(n.id)) {
+            ids.push(n.id);
+          }
+        }
+      }
+      return ids;
+    },
+    [],
+  );
+
   const hierarchyGraph = useMemo(() => {
     const nodeMap = new Map<string, GraphNode>();
     const edgeMap = new Map<string, RenderEdge>();
 
-    for (const [key, level] of Object.entries(levels)) {
-      for (const n of level.nodes) {
+    for (const lvl of Object.values(graphLevels)) {
+      for (const n of lvl.nodes) {
         if (nodeMap.size >= MAX_VISIBLE_NODES) {
           break;
         }
         nodeMap.set(n.id, n);
       }
-      for (const e of level.edges) {
-        const eid = `${key}:${e.from}->${e.to}`;
-        edgeMap.set(eid, {
-          id: eid,
-          from: e.from,
-          to: e.to,
-          kind: "agg",
-          label: e.count > 1 ? String(e.count) : "",
-        });
+    }
+
+    for (const lvl of Object.values(graphLevels)) {
+      for (const e of lvl.edges) {
+        const edgeKind =
+          e.kind === "reference"
+            ? "reference"
+            : e.kind === "call"
+              ? "call"
+              : "agg";
+        const key = `${e.from}->${e.to}`;
+        const existing = edgeMap.get(key);
+        if (!existing || e.count >= existing.count) {
+          edgeMap.set(key, {
+            id: key,
+            from: e.from,
+            to: e.to,
+            kind: edgeKind,
+            count: e.count,
+          });
+        }
       }
     }
 
@@ -116,10 +256,10 @@ export function App() {
     const edges = [...edgeMap.values()].filter(
       (e) => allowedIds.has(e.from) && allowedIds.has(e.to),
     );
-    const hasTruncated = Object.values(levels).some((l) => l.truncated);
+    const hasTruncated = Object.values(graphLevels).some((l) => l.truncated);
 
     return { nodes, edges, hasTruncated };
-  }, [levels]);
+  }, [graphLevels]);
 
   const neighborsGraph = useMemo(() => {
     if (!neighborsView) {
@@ -130,36 +270,24 @@ export function App() {
     nodeMap.set(neighborsView.center.id, neighborsView.center);
 
     const edges: RenderEdge[] = [];
-    const seenEdges = new Set<string>();
+    const seen = new Set<string>();
 
-    for (const entry of neighborsView.callers) {
+    for (const entry of [
+      ...neighborsView.callers,
+      ...neighborsView.callees,
+    ]) {
       if (nodeMap.size < MAX_VISIBLE_NODES) {
         nodeMap.set(entry.node.id, entry.node);
       }
       const eid = `${entry.edge.from}->${entry.edge.to}:${entry.edge.kind}`;
-      if (!seenEdges.has(eid)) {
-        seenEdges.add(eid);
+      if (!seen.has(eid)) {
+        seen.add(eid);
         edges.push({
           id: eid,
           from: entry.edge.from,
           to: entry.edge.to,
           kind: entry.edge.kind,
-        });
-      }
-    }
-
-    for (const entry of neighborsView.callees) {
-      if (nodeMap.size < MAX_VISIBLE_NODES) {
-        nodeMap.set(entry.node.id, entry.node);
-      }
-      const eid = `${entry.edge.from}->${entry.edge.to}:${entry.edge.kind}`;
-      if (!seenEdges.has(eid)) {
-        seenEdges.add(eid);
-        edges.push({
-          id: eid,
-          from: entry.edge.from,
-          to: entry.edge.to,
-          kind: entry.edge.kind,
+          count: 1,
         });
       }
     }
@@ -176,6 +304,7 @@ export function App() {
     async (fnId: string, limitPerDir = 149) => {
       setLoading(true);
       setError(null);
+      setNeighborsLoading(true);
       try {
         const [details, callersRes, calleesRes] = await Promise.all([
           fetchNode(fnId),
@@ -183,6 +312,8 @@ export function App() {
           fetchNeighbors(fnId, "callees", limitPerDir),
         ]);
         setSelectedNode(details);
+        setInspectorCallers(callersRes.neighbors);
+        setInspectorCallees(calleesRes.neighbors);
         setMode("neighbors");
         setNeighborsView({
           center: details,
@@ -195,33 +326,44 @@ export function App() {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
+        setNeighborsLoading(false);
       }
     },
     [],
   );
 
-  const expandContainer = useCallback(
+  const expandGraphContainer = useCallback(
     async (node: GraphNode, requestedLimit = DEFAULT_PAGE_LIMIT) => {
       setLoading(true);
       setError(null);
+      void loadInspectorDetails(node.id);
+
       try {
-        const details = await fetchNode(node.id);
-        setSelectedNode(details);
+        const currentVisibleCount = Object.values(graphLevels).reduce(
+          (sum, lvl) => sum + lvl.nodes.length,
+          0,
+        );
+        const existingLvlCount = graphLevels[node.id]?.nodes.length ?? 0;
+        const otherNodesCount = currentVisibleCount - existingLvlCount;
+        const remaining = MAX_VISIBLE_NODES - otherNodesCount;
 
-        const existingKey = node.id;
-        const alreadyLoadedCount = Object.entries(levels)
-          .filter(([k]) => k !== existingKey)
-          .reduce((acc, [, lvl]) => acc + lvl.nodes.length, 0);
-
-        const remaining = MAX_VISIBLE_NODES - alreadyLoadedCount;
+        const nextExpanded = graphExpandedIds.includes(node.id)
+          ? graphExpandedIds
+          : [...graphExpandedIds, node.id];
 
         if (remaining <= 0) {
-          // Isolate at this container when adding inside current view would exceed 300 nodes
+          // Isolate at this container when adding in-place would exceed 300 nodes
           const data = await fetchChildren(
             node.id,
             Math.min(requestedLimit, MAX_VISIBLE_NODES),
+            0,
+            [],
+            [node.id],
           );
-          setLevels({
+          setMode("hierarchy");
+          setNeighborsView(null);
+          setGraphExpandedIds([node.id]);
+          setGraphLevels({
             [node.id]: {
               nodes: data.nodes,
               edges: data.edges,
@@ -229,54 +371,274 @@ export function App() {
               limit: Math.min(requestedLimit, MAX_VISIBLE_NODES),
             },
           });
-          setBreadcrumb((prev) => {
-            const existingIdx = prev.findIndex((b) => b.id === node.id);
-            if (existingIdx !== -1) {
-              return prev.slice(0, existingIdx + 1);
+        } else {
+          const otherTerminals = computeTerminalIds(graphLevels, nextExpanded);
+          const effectiveLimit = Math.min(requestedLimit, remaining);
+          const data = await fetchChildren(
+            node.id,
+            effectiveLimit,
+            0,
+            otherTerminals,
+            nextExpanded,
+          );
+
+          setMode("hierarchy");
+          setNeighborsView(null);
+          setGraphExpandedIds(nextExpanded);
+          setGraphLevels((prev) => {
+            const next: Record<string, GraphLevelState> = {};
+            for (const [key, lvl] of Object.entries(prev)) {
+              if (key === node.id) {
+                continue;
+              }
+              next[key] = {
+                ...lvl,
+                edges: lvl.edges.filter(
+                  (e) => e.from !== node.id && e.to !== node.id,
+                ),
+              };
             }
-            return [...prev, { id: node.id, name: displayNodeName(node) }];
+            next[node.id] = {
+              nodes: data.nodes,
+              edges: data.edges,
+              truncated: data.truncated,
+              limit: effectiveLimit,
+            };
+            return next;
           });
-          return;
         }
 
-        const effectiveLimit = Math.min(requestedLimit, remaining);
-        const data = await fetchChildren(node.id, effectiveLimit);
-        setMode("hierarchy");
-        setNeighborsView(null);
-        setLevels((prev) => ({
-          ...prev,
-          [node.id]: {
-            nodes: data.nodes,
-            edges: data.edges,
-            truncated: data.truncated,
-            limit: effectiveLimit,
-          },
-        }));
+        setTreeExpandedIds((prev) => {
+          const next = new Set(prev);
+          next.add(node.id);
+          return next;
+        });
+
         setBreadcrumb((prev) => {
-          const existingIdx = prev.findIndex((b) => b.id === node.id);
-          if (existingIdx !== -1) {
-            return prev.slice(0, existingIdx + 1);
+          const idx = prev.findIndex((b) => b.id === node.id);
+          if (idx !== -1) {
+            return prev.slice(0, idx + 1);
           }
           return [...prev, { id: node.id, name: displayNodeName(node) }];
         });
+
+        // Also sync children into tree cache
+        const treeCached = treeLevels[node.id];
+        if (!treeCached || treeCached.nodes.length === 0) {
+          const treeRes = await fetchChildren(node.id, DEFAULT_PAGE_LIMIT);
+          setTreeLevels((prev) => ({
+            ...prev,
+            [node.id]: {
+              nodes: treeRes.nodes,
+              truncated: treeRes.truncated,
+              loading: false,
+              limit: DEFAULT_PAGE_LIMIT,
+            },
+          }));
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
       }
     },
-    [levels],
+    [
+      computeTerminalIds,
+      graphExpandedIds,
+      graphLevels,
+      loadInspectorDetails,
+      treeLevels,
+    ],
   );
 
-  const handleNodeClick = useCallback(
+  const collapseGraphContainer = useCallback(
+    async (node: GraphNode) => {
+      const descendants = collectDescendantIds(node.id, graphLevels);
+      descendants.add(node.id);
+
+      const nextLevels: Record<string, GraphLevelState> = {};
+      for (const [key, lvl] of Object.entries(graphLevels)) {
+        if (!descendants.has(key)) {
+          nextLevels[key] = lvl;
+        }
+      }
+
+      const nextExpanded = graphExpandedIds.filter((id) => !descendants.has(id));
+      const rootKeyTarget = nextLevels[ROOT_KEY]
+        ? ROOT_KEY
+        : Object.keys(nextLevels)[0];
+
+      setGraphLevels(nextLevels);
+      setGraphExpandedIds(nextExpanded);
+      setMode("hierarchy");
+      setNeighborsView(null);
+
+      setBreadcrumb((prev) => {
+        const idx = prev.findIndex((b) => b.id === node.id);
+        if (idx > 0) {
+          return prev.slice(0, idx);
+        }
+        return prev.filter((b) => !b.id || !descendants.has(b.id));
+      });
+
+      void loadInspectorDetails(node.id);
+
+      // Refresh lifted edges for the collapsed node + remaining visible terminals
+      if (rootKeyTarget) {
+        const remainingTerminals = computeTerminalIds(nextLevels, nextExpanded);
+        try {
+          const refreshed =
+            rootKeyTarget === ROOT_KEY
+              ? await fetchRoots(
+                  nextLevels[ROOT_KEY]!.limit,
+                  0,
+                  remainingTerminals,
+                  nextExpanded,
+                )
+              : await fetchChildren(
+                  rootKeyTarget,
+                  nextLevels[rootKeyTarget]!.limit,
+                  0,
+                  remainingTerminals,
+                  nextExpanded,
+                );
+          setGraphLevels((prev) => {
+            if (!prev[rootKeyTarget]) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [rootKeyTarget]: {
+                ...prev[rootKeyTarget]!,
+                edges: refreshed.edges,
+              },
+            };
+          });
+        } catch {
+          // Ignore transient refresh failure
+        }
+      }
+    },
+    [computeTerminalIds, graphExpandedIds, graphLevels, loadInspectorDetails],
+  );
+
+  const handleGraphNodeClick = useCallback(
     (node: GraphNode) => {
       if (isContainerKind(node.kind)) {
-        void expandContainer(node);
+        if (mode === "hierarchy" && graphExpandedIds.includes(node.id)) {
+          void collapseGraphContainer(node);
+        } else {
+          void expandGraphContainer(node);
+        }
       } else {
         void openFunctionNeighbors(node.id);
       }
     },
-    [expandContainer, openFunctionNeighbors],
+    [
+      collapseGraphContainer,
+      expandGraphContainer,
+      graphExpandedIds,
+      mode,
+      openFunctionNeighbors,
+    ],
+  );
+
+  const handleTreeToggleExpand = useCallback(
+    async (node: GraphNode) => {
+      const isExpanded = treeExpandedIds.has(node.id);
+      if (isExpanded) {
+        setTreeExpandedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(node.id);
+          return next;
+        });
+        return;
+      }
+
+      setTreeExpandedIds((prev) => {
+        const next = new Set(prev);
+        next.add(node.id);
+        return next;
+      });
+
+      if (!treeLevels[node.id]) {
+        setTreeLevels((prev) => ({
+          ...prev,
+          [node.id]: {
+            nodes: [],
+            truncated: false,
+            loading: true,
+            limit: DEFAULT_PAGE_LIMIT,
+          },
+        }));
+        try {
+          const res = await fetchChildren(node.id, DEFAULT_PAGE_LIMIT);
+          setTreeLevels((prev) => ({
+            ...prev,
+            [node.id]: {
+              nodes: res.nodes,
+              truncated: res.truncated,
+              loading: false,
+              limit: DEFAULT_PAGE_LIMIT,
+            },
+          }));
+        } catch {
+          setTreeLevels((prev) => ({
+            ...prev,
+            [node.id]: {
+              nodes: [],
+              truncated: false,
+              loading: false,
+              limit: DEFAULT_PAGE_LIMIT,
+            },
+          }));
+        }
+      }
+    },
+    [treeExpandedIds, treeLevels],
+  );
+
+  const handleTreeLoadMore = useCallback(
+    async (parentId: string | null) => {
+      const key = parentId ?? ROOT_KEY;
+      const cur = treeLevels[key];
+      const nextLimit = Math.min(1000, (cur?.limit ?? DEFAULT_PAGE_LIMIT) + 200);
+      setTreeLevels((prev) => ({
+        ...prev,
+        [key]: {
+          nodes: cur?.nodes ?? [],
+          truncated: cur?.truncated ?? false,
+          loading: true,
+          limit: nextLimit,
+        },
+      }));
+      try {
+        const res =
+          parentId === null
+            ? await fetchRoots(nextLimit)
+            : await fetchChildren(parentId, nextLimit);
+        setTreeLevels((prev) => ({
+          ...prev,
+          [key]: {
+            nodes: res.nodes,
+            truncated: res.truncated,
+            loading: false,
+            limit: nextLimit,
+          },
+        }));
+      } catch {
+        setTreeLevels((prev) => ({
+          ...prev,
+          [key]: {
+            nodes: cur?.nodes ?? [],
+            truncated: false,
+            loading: false,
+            limit: nextLimit,
+          },
+        }));
+      }
+    },
+    [treeLevels],
   );
 
   const handleBreadcrumbClick = useCallback(
@@ -286,25 +648,27 @@ export function App() {
         return;
       }
 
-      setMode("hierarchy");
-      setNeighborsView(null);
-
       if (index === 0) {
         void loadRoots(DEFAULT_PAGE_LIMIT);
         return;
       }
 
+      setMode("hierarchy");
+      setNeighborsView(null);
       const nextTrail = breadcrumb.slice(0, index + 1);
       const allowedKeys = new Set<string>([ROOT_KEY]);
+      const nextExpanded: string[] = [];
       for (const item of nextTrail) {
         if (item.id) {
           allowedKeys.add(item.id);
+          nextExpanded.push(item.id);
         }
       }
 
       setBreadcrumb(nextTrail);
-      setLevels((prev) => {
-        const next: Record<string, LevelState> = {};
+      setGraphExpandedIds(nextExpanded);
+      setGraphLevels((prev) => {
+        const next: Record<string, GraphLevelState> = {};
         for (const [k, v] of Object.entries(prev)) {
           if (allowedKeys.has(k)) {
             next[k] = v;
@@ -316,6 +680,189 @@ export function App() {
     [breadcrumb, loadRoots],
   );
 
+  const handleGoUpOneLevel = useCallback(() => {
+    if (mode === "neighbors") {
+      handleBreadcrumbClick(breadcrumb.length - 1);
+      return;
+    }
+    if (breadcrumb.length > 1) {
+      handleBreadcrumbClick(breadcrumb.length - 2);
+    } else if (graphExpandedIds.length > 0) {
+      void loadRoots(DEFAULT_PAGE_LIMIT);
+    }
+  }, [
+    breadcrumb.length,
+    graphExpandedIds.length,
+    handleBreadcrumbClick,
+    loadRoots,
+    mode,
+  ]);
+
+  // Global keyboard shortcuts: Ctrl+K (search) and Esc (up one level)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+        return;
+      }
+      if (
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !searchOpen &&
+        !document.querySelector('[role="dialog"]')
+      ) {
+        handleGoUpOneLevel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleGoUpOneLevel, searchOpen]);
+
+  const revealAncestorsInTree = useCallback(
+    async (ancestors: readonly GraphNode[]) => {
+      const updates: Record<string, TreeLevelData> = {};
+      if (!treeLevels[ROOT_KEY]) {
+        const roots = await fetchRoots(DEFAULT_PAGE_LIMIT);
+        updates[ROOT_KEY] = {
+          nodes: roots.nodes,
+          truncated: roots.truncated,
+          loading: false,
+          limit: DEFAULT_PAGE_LIMIT,
+        };
+      }
+
+      for (const anc of ancestors) {
+        if (!treeLevels[anc.id]) {
+          const children = await fetchChildren(anc.id, DEFAULT_PAGE_LIMIT);
+          updates[anc.id] = {
+            nodes: children.nodes,
+            truncated: children.truncated,
+            loading: false,
+            limit: DEFAULT_PAGE_LIMIT,
+          };
+        }
+      }
+
+      if (Object.keys(updates).length > 0) {
+        setTreeLevels((prev) => ({ ...prev, ...updates }));
+      }
+
+      setTreeExpandedIds((prev) => {
+        const next = new Set(prev);
+        for (const anc of ancestors) {
+          next.add(anc.id);
+        }
+        return next;
+      });
+    },
+    [treeLevels],
+  );
+
+  const handleSelectSearchResult = useCallback(
+    async (item: SearchResultItem) => {
+      setLoading(true);
+      setError(null);
+      try {
+        await revealAncestorsInTree(item.ancestors);
+
+        if (isContainerKind(item.node.kind)) {
+          // Build compound hierarchy along ancestor path down to the selected container
+          const roots = await fetchRoots(DEFAULT_PAGE_LIMIT);
+          const nextLevels: Record<string, GraphLevelState> = {
+            [ROOT_KEY]: {
+              nodes: roots.nodes,
+              edges: roots.edges,
+              truncated: roots.truncated,
+              limit: DEFAULT_PAGE_LIMIT,
+            },
+          };
+          const chain = [...item.ancestors, item.node];
+          const nextExpanded: string[] = [];
+          const nextCrumbs: BreadcrumbItem[] = [{ id: null, name: "Root" }];
+
+          for (const container of chain) {
+            const totalSoFar = Object.values(nextLevels).reduce(
+              (s, l) => s + l.nodes.length,
+              0,
+            );
+            const remaining = MAX_VISIBLE_NODES - totalSoFar;
+            if (remaining <= 0) {
+              break;
+            }
+            nextExpanded.push(container.id);
+            const peers = computeTerminalIds(nextLevels, nextExpanded);
+            const childRes = await fetchChildren(
+              container.id,
+              Math.min(DEFAULT_PAGE_LIMIT, remaining),
+              0,
+              peers,
+              nextExpanded,
+            );
+            nextLevels[container.id] = {
+              nodes: childRes.nodes,
+              edges: childRes.edges,
+              truncated: childRes.truncated,
+              limit: Math.min(DEFAULT_PAGE_LIMIT, remaining),
+            };
+            nextCrumbs.push({
+              id: container.id,
+              name: displayNodeName(container),
+            });
+          }
+
+          setMode("hierarchy");
+          setNeighborsView(null);
+          setGraphLevels(nextLevels);
+          setGraphExpandedIds(nextExpanded);
+          setBreadcrumb(nextCrumbs);
+          void loadInspectorDetails(item.node.id);
+        } else {
+          const nextCrumbs: BreadcrumbItem[] = [
+            { id: null, name: "Root" },
+            ...item.ancestors.map((a) => ({
+              id: a.id,
+              name: displayNodeName(a),
+            })),
+          ];
+          setBreadcrumb(nextCrumbs);
+          await openFunctionNeighbors(item.node.id);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      computeTerminalIds,
+      loadInspectorDetails,
+      openFunctionNeighbors,
+      revealAncestorsInTree,
+    ],
+  );
+
+  const handleTreeSelectNode = useCallback(
+    (node: GraphNode) => {
+      if (isContainerKind(node.kind)) {
+        if (mode === "hierarchy" && graphExpandedIds.includes(node.id)) {
+          void loadInspectorDetails(node.id);
+        } else {
+          void expandGraphContainer(node);
+        }
+      } else {
+        void openFunctionNeighbors(node.id);
+      }
+    },
+    [
+      expandGraphContainer,
+      graphExpandedIds,
+      loadInspectorDetails,
+      mode,
+      openFunctionNeighbors,
+    ],
+  );
+
   const activeNodes =
     mode === "neighbors" ? neighborsGraph.nodes : hierarchyGraph.nodes;
   const activeEdges =
@@ -323,7 +870,7 @@ export function App() {
 
   const activeLevelKey =
     breadcrumb[breadcrumb.length - 1]?.id ?? ROOT_KEY;
-  const activeLevel = levels[activeLevelKey];
+  const activeLevel = graphLevels[activeLevelKey];
 
   const canShowMore =
     mode === "hierarchy"
@@ -347,10 +894,10 @@ export function App() {
       return;
     }
 
-    const currentLevel = levels[currentCrumb?.id ?? ROOT_KEY];
+    const curLvl = graphLevels[currentCrumb?.id ?? ROOT_KEY];
     const nextLimit = Math.min(
       MAX_VISIBLE_NODES,
-      (currentLevel?.limit ?? DEFAULT_PAGE_LIMIT) + Math.min(100, remaining),
+      (curLvl?.limit ?? DEFAULT_PAGE_LIMIT) + Math.min(100, remaining),
     );
 
     if (!currentCrumb || currentCrumb.id === null) {
@@ -358,182 +905,251 @@ export function App() {
     } else {
       const node = activeNodes.find((n) => n.id === currentCrumb.id);
       if (node) {
-        void expandContainer(node, nextLimit);
+        void expandGraphContainer(node, nextLimit);
       }
     }
   }, [
+    activeNodes,
+    breadcrumb,
+    expandGraphContainer,
+    graphLevels,
+    loadRoots,
     mode,
     neighborsView,
-    breadcrumb,
-    activeNodes,
-    levels,
-    loadRoots,
-    expandContainer,
     openFunctionNeighbors,
   ]);
 
-  const atHardCap = activeNodes.length >= MAX_VISIBLE_NODES;
+  // Resizer drag logic
+  const dragState = useRef<{
+    side: "left" | "right";
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      const d = dragState.current;
+      if (!d) {
+        return;
+      }
+      if (d.side === "left") {
+        const next = Math.max(200, Math.min(420, d.startWidth + (e.clientX - d.startX)));
+        setLeftWidth(next);
+      } else {
+        const next = Math.max(240, Math.min(480, d.startWidth - (e.clientX - d.startX)));
+        setRightWidth(next);
+      }
+    };
+    const onMouseUp = () => {
+      dragState.current = null;
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, []);
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">Omnix</div>
-        <nav className="breadcrumbs" aria-label="Hierarchy Breadcrumb">
-          {breadcrumb.map((item, idx) => (
-            <span key={item.id ?? ROOT_KEY} className="crumb-wrap">
-              {idx > 0 && <span className="crumb-sep">/</span>}
-              <button
-                type="button"
-                className={`crumb-btn ${
-                  mode === "hierarchy" && idx === breadcrumb.length - 1
-                    ? "active"
-                    : ""
-                }`}
-                onClick={() => handleBreadcrumbClick(idx)}
-              >
-                {item.name}
-              </button>
-            </span>
-          ))}
-          {mode === "neighbors" && neighborsView && (
-            <span className="crumb-wrap">
-              <span className="crumb-sep">/</span>
-              <span className="crumb-focus">
-                {neighborsView.center.name} (neighbors)
-              </span>
-            </span>
-          )}
-        </nav>
-
-        <div className="status-controls">
-          <span className="node-counter">
-            {activeNodes.length} / {MAX_VISIBLE_NODES} nodes
-          </span>
-          {canShowMore && (
+    <TooltipProvider delayDuration={250}>
+      <div className="flex flex-col h-screen w-screen bg-[var(--bg-base)] text-[var(--text-primary)] select-none">
+        {/* Top Bar */}
+        <header className="flex items-center justify-between gap-3 h-11 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <button
               type="button"
-              className="action-btn"
-              onClick={handleShowMore}
-              disabled={loading}
+              onClick={() => void loadRoots(DEFAULT_PAGE_LIMIT)}
+              className="flex items-center gap-2 shrink-0 cursor-pointer group"
             >
-              Show more
-            </button>
-          )}
-          {atHardCap && (
-            <span className="cap-badge">300-node render cap reached</span>
-          )}
-        </div>
-      </header>
-
-      <main className="workspace">
-        <section className="canvas-pane">
-          {loading && <div className="banner">Loading graph slice...</div>}
-          {error && <div className="banner error">{error}</div>}
-          <GraphCanvas
-            nodes={activeNodes}
-            edges={activeEdges}
-            focusedNodeId={mode === "neighbors" ? neighborsView?.center.id ?? null : null}
-            selectedNodeId={selectedNode?.id ?? null}
-            onNodeClick={handleNodeClick}
-          />
-          <footer className="legend">
-            <span><i className="swatch folder" /> Folder</span>
-            <span><i className="swatch module" /> Module</span>
-            <span><i className="swatch class" /> Class</span>
-            <span><i className="swatch fn" /> Function / Method</span>
-            <span><i className="swatch dead" /> Dead</span>
-            <span><i className="line solid" /> Call</span>
-            <span><i className="line dashed" /> Reference</span>
-          </footer>
-        </section>
-
-        <aside className="side-panel">
-          <h2>Node Details</h2>
-          {!selectedNode ? (
-            <p className="muted">
-              Click a folder, module, or class to expand its children inside it.
-              Click a function or method to inspect its callers and callees.
-            </p>
-          ) : (
-            <div className="details">
-              <div className="detail-header">
-                <strong>{displayNodeName(selectedNode)}</strong>
-                <span className="kind-pill">{selectedNode.kind}</span>
-                {selectedNode.extra?.dead === true && (
-                  <span className="dead-pill">dead</span>
-                )}
+              <div className="w-5 h-5 rounded-[6px] bg-[var(--accent)] flex items-center justify-center text-[11px] font-bold text-white shadow-sm">
+                O
               </div>
-              <dl className="detail-list">
-                <dt>ID</dt>
-                <dd className="mono">{selectedNode.id}</dd>
-                <dt>File</dt>
-                <dd className="mono">{selectedNode.file}</dd>
-                <dt>Line</dt>
-                <dd>{selectedNode.line}</dd>
-                {selectedNode.parent && (
-                  <>
-                    <dt>Parent</dt>
-                    <dd className="mono">{selectedNode.parent}</dd>
-                  </>
-                )}
-                {selectedNode.extra && (
-                  <>
-                    <dt>Extra</dt>
-                    <dd className="mono">
-                      {JSON.stringify(selectedNode.extra)}
-                    </dd>
-                  </>
-                )}
-              </dl>
+              <span className="text-[13px] font-semibold tracking-tight text-[var(--text-primary)] group-hover:text-white">
+                Omnix
+              </span>
+            </button>
+
+            <div className="w-px h-4 bg-[var(--border-subtle)] shrink-0" />
+
+            <nav
+              aria-label="Breadcrumb"
+              className="flex items-center gap-1 min-w-0 overflow-x-auto"
+            >
+              {breadcrumb.map((item, idx) => {
+                const isActive =
+                  mode === "hierarchy" && idx === breadcrumb.length - 1;
+                return (
+                  <div
+                    key={item.id ?? ROOT_KEY}
+                    className="flex items-center gap-1 shrink-0"
+                  >
+                    {idx > 0 && (
+                      <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleBreadcrumbClick(idx)}
+                      className={`px-2 py-1 rounded-[6px] text-xs font-medium transition-colors cursor-pointer ${
+                        isActive
+                          ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-default)]"
+                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      {item.name}
+                    </button>
+                  </div>
+                );
+              })}
 
               {mode === "neighbors" && neighborsView && (
-                <div className="neighbor-lists">
-                  <h3>Callers ({neighborsView.callers.length})</h3>
-                  {neighborsView.callers.length === 0 ? (
-                    <p className="muted">No callers</p>
-                  ) : (
-                    <ul>
-                      {neighborsView.callers.map((c) => (
-                        <li key={`in-${c.node.id}-${c.edge.kind}`}>
-                          <button
-                            type="button"
-                            className="neighbor-link"
-                            onClick={() => void handleNodeClick(c.node)}
-                          >
-                            <span>{displayNodeName(c.node)}</span>
-                            <span className="edge-tag">{c.edge.kind}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-
-                  <h3>Callees ({neighborsView.callees.length})</h3>
-                  {neighborsView.callees.length === 0 ? (
-                    <p className="muted">No callees</p>
-                  ) : (
-                    <ul>
-                      {neighborsView.callees.map((c) => (
-                        <li key={`out-${c.node.id}-${c.edge.kind}`}>
-                          <button
-                            type="button"
-                            className="neighbor-link"
-                            onClick={() => void handleNodeClick(c.node)}
-                          >
-                            <span>{displayNodeName(c.node)}</span>
-                            <span className="edge-tag">{c.edge.kind}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                <div className="flex items-center gap-1 shrink-0">
+                  <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  <span className="px-2 py-1 rounded-[6px] text-xs font-medium bg-[var(--accent-soft)] text-[#c7d2fe] border border-[rgba(94,106,210,0.35)]">
+                    {displayNodeName(neighborsView.center)}
+                  </span>
                 </div>
               )}
-            </div>
+            </nav>
+          </div>
+
+          {/* Search trigger & status */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="flex items-center justify-between gap-4 h-7 w-56 px-2.5 rounded-[7px] border border-[var(--border-default)] bg-[var(--bg-base)] hover:bg-[var(--bg-hover)] text-xs text-[var(--text-muted)] transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Search className="w-3.5 h-3.5" />
+                <span>Search symbols…</span>
+              </span>
+              <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                Ctrl K
+              </kbd>
+            </button>
+
+            <Badge variant="subtle" className="font-mono h-6 px-2">
+              {activeNodes.length} / {MAX_VISIBLE_NODES}
+            </Badge>
+
+            {canShowMore && (
+              <Button
+                variant="default"
+                size="sm"
+                onClick={handleShowMore}
+                disabled={loading}
+              >
+                Show more
+              </Button>
+            )}
+
+            {activeNodes.length >= MAX_VISIBLE_NODES && (
+              <Badge variant="accent">Cap 300</Badge>
+            )}
+
+            {!inspectorOpen && (
+              <Button
+                size="icon"
+                variant="outline"
+                aria-label="Open inspector"
+                onClick={() => setInspectorOpen(true)}
+              >
+                <PanelRightOpen className="w-3.5 h-3.5" />
+              </Button>
+            )}
+          </div>
+        </header>
+
+        {/* Main 3-pane workspace */}
+        <div className="flex flex-1 min-h-0">
+          {/* Left lazy-loaded sidebar tree */}
+          <aside
+            style={{ width: `${leftWidth}px` }}
+            className="shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] flex flex-col min-h-0"
+          >
+            <SidebarTree
+              rootKey={ROOT_KEY}
+              levels={treeLevels}
+              expandedIds={treeExpandedIds}
+              selectedNodeId={selectedNode?.id ?? null}
+              error={error}
+              onToggleExpand={(n) => void handleTreeToggleExpand(n)}
+              onSelectNode={handleTreeSelectNode}
+              onLoadMore={(pid) => void handleTreeLoadMore(pid)}
+            />
+          </aside>
+
+          {/* Left resizer */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            onMouseDown={(e) => {
+              dragState.current = {
+                side: "left",
+                startX: e.clientX,
+                startWidth: leftWidth,
+              };
+            }}
+            className="w-1 cursor-col-resize hover:bg-[var(--accent)]/60 transition-colors shrink-0"
+          />
+
+          {/* Center Graph Canvas */}
+          <main className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+            <GraphCanvas
+              nodes={activeNodes}
+              edges={activeEdges}
+              focusedNodeId={
+                mode === "neighbors" ? (neighborsView?.center.id ?? null) : null
+              }
+              selectedNodeId={selectedNode?.id ?? null}
+              loading={loading}
+              error={error}
+              onRetry={() => void loadRoots(DEFAULT_PAGE_LIMIT)}
+              onResetToRoots={() => void loadRoots(DEFAULT_PAGE_LIMIT)}
+              onNodeClick={handleGraphNodeClick}
+            />
+          </main>
+
+          {/* Right Inspector (collapsible + resizable) */}
+          {inspectorOpen && (
+            <>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                onMouseDown={(e) => {
+                  dragState.current = {
+                    side: "right",
+                    startX: e.clientX,
+                    startWidth: rightWidth,
+                  };
+                }}
+                className="w-1 cursor-col-resize hover:bg-[var(--accent)]/60 transition-colors shrink-0"
+              />
+              <aside
+                style={{ width: `${rightWidth}px` }}
+                className="shrink-0 border-l border-[var(--border-subtle)] flex flex-col min-h-0"
+              >
+                <InspectorPanel
+                  node={selectedNode}
+                  callers={inspectorCallers}
+                  callees={inspectorCallees}
+                  neighborsLoading={neighborsLoading}
+                  onSelectNeighbor={(n) => void handleGraphNodeClick(n)}
+                  onCollapse={() => setInspectorOpen(false)}
+                />
+              </aside>
+            </>
           )}
-        </aside>
-      </main>
-    </div>
+        </div>
+
+        <SearchPalette
+          open={searchOpen}
+          onOpenChange={setSearchOpen}
+          onSelectResult={(item) => void handleSelectSearchResult(item)}
+        />
+      </div>
+    </TooltipProvider>
   );
 }
 

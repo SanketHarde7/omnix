@@ -2,7 +2,12 @@ import http from "node:http";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { createApp } from "../src/server/app.js";
-import { createIndexes, openDatabase, resetSchema } from "../src/storage/db.js";
+import {
+  createIndexes,
+  openDatabase,
+  rebuildSearchIndex,
+  resetSchema,
+} from "../src/storage/db.js";
 import { buildAggregatedEdges } from "../src/storage/ingest.js";
 
 const TARGET_NODES = 200_000;
@@ -110,7 +115,11 @@ async function main(): Promise<void> {
         insertEdge.run(functionIds[i]!, hubId, "call");
         edgeCount++;
         if (edgeCount < TARGET_EDGES) {
-          insertEdge.run(hubId, functionIds[i + 1000]!, i % 10 === 0 ? "reference" : "call");
+          insertEdge.run(
+            hubId,
+            functionIds[i + 1000]!,
+            i % 10 === 0 ? "reference" : "call",
+          );
           edgeCount++;
         }
       }
@@ -119,7 +128,6 @@ async function main(): Promise<void> {
       const fnLen = functionIds.length;
       while (edgeCount < TARGET_EDGES) {
         const fromIdx = nextRand() % fnLen;
-        // 50% nearby/intra-area calls, 50% global calls
         const toIdx =
           (edgeCount & 1) === 0
             ? (fromIdx + 1 + (nextRand() % 200)) % fnLen
@@ -134,6 +142,7 @@ async function main(): Promise<void> {
     const tInsert = performance.now();
 
     createIndexes(db);
+    rebuildSearchIndex(db);
     const tIndex = performance.now();
 
     buildAggregatedEdges(db);
@@ -154,7 +163,7 @@ async function main(): Promise<void> {
     console.log(`  edges:     ${edgeCountRow.count}`);
     console.log(`  agg_edges: ${aggCountRow.count}`);
     console.log(
-      `  build timings: insert=${(tInsert - tStart).toFixed(0)}ms, indexes=${(tIndex - tInsert).toFixed(0)}ms, agg_edges=${(tAgg - tIndex).toFixed(0)}ms`,
+      `  build timings: insert=${(tInsert - tStart).toFixed(0)}ms, indexes+fts=${(tIndex - tInsert).toFixed(0)}ms, agg_edges=${(tAgg - tIndex).toFixed(0)}ms`,
     );
 
     db.pragma("wal_checkpoint(TRUNCATE)");
@@ -173,10 +182,19 @@ async function main(): Promise<void> {
     }
     const baseUrl = `http://127.0.0.1:${address.port}`;
 
-    // Initialize Node fetch/undici client pool before timing SQL/API endpoints
     await timedFetch(baseUrl, "/api/health");
 
     const hubId = functionIds[0]!;
+    const otherRootPeers = Array.from(
+      { length: 19 },
+      (_, i) => `folder:pkg-${pad2(i + 1)}`,
+    ).join(",");
+    const expandedChain = [
+      "folder:pkg-00",
+      "folder:pkg-00/sub-00",
+      "pkg-00/sub-00/mod-00.ts#<module>",
+    ].join(",");
+
     const endpoints = [
       { label: "GET /api/roots", url: "/api/roots" },
       {
@@ -192,6 +210,10 @@ async function main(): Promise<void> {
         url: `/api/children/${encodeURIComponent("pkg-00/sub-00/mod-00.ts#<module>")}`,
       },
       {
+        label: "GET /api/children (cross-level 200+19)",
+        url: `/api/children/${encodeURIComponent("pkg-00/sub-00/mod-00.ts#<module>")}?visible=${encodeURIComponent(otherRootPeers)}&expanded=${encodeURIComponent(expandedChain)}`,
+      },
+      {
         label: "GET /api/node/:id",
         url: `/api/node/${encodeURIComponent(hubId)}`,
       },
@@ -202,6 +224,22 @@ async function main(): Promise<void> {
       {
         label: "GET /api/node/:id/neighbors?dir=callees",
         url: `/api/node/${encodeURIComponent(hubId)}/neighbors?dir=callees`,
+      },
+      {
+        label: "GET /api/search?q=fn_123 (prefix)",
+        url: "/api/search?q=fn_123",
+      },
+      {
+        label: "GET /api/search?q=123 (contains FTS5)",
+        url: "/api/search?q=123",
+      },
+      {
+        label: "GET /api/search?q=ab (short 2-char)",
+        url: "/api/search?q=ab",
+      },
+      {
+        label: "GET /api/search?q=zzzznonexistent",
+        url: "/api/search?q=zzzznonexistent",
       },
     ];
 
@@ -225,7 +263,9 @@ async function main(): Promise<void> {
     readDb.close();
 
     if (slow) {
-      console.error("\nFAIL: At least one endpoint exceeded 100 ms or returned non-200.");
+      console.error(
+        "\nFAIL: At least one endpoint exceeded 100 ms or returned non-200.",
+      );
       process.exitCode = 1;
     } else {
       console.log("\nPASS: All endpoints responded in < 100 ms.");
