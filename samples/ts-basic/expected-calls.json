@@ -1,0 +1,14 @@
+[
+  { "caller": "main.ts:main", "callee": "orders.ts:processOrder" },
+  { "caller": "main.ts:main", "callee": "report.ts:printReport" },
+  { "caller": "orders.ts:processOrder", "callee": "orders.ts:Cart.addItem" },
+  { "caller": "orders.ts:processOrder", "callee": "orders.ts:calculateTotal" },
+  { "caller": "orders.ts:processOrder", "callee": "utils.ts:format" },
+  { "caller": "orders.ts:calculateTotal", "callee": "orders.ts:Cart.total" },
+  { "caller": "orders.ts:calculateTotal", "callee": "orders.ts:applyDiscount" },
+  { "caller": "orders.ts:calculateTotal", "callee": "utils.ts:round" },
+  { "caller": "orders.ts:Cart.total", "callee": "utils.ts:round" },
+  { "caller": "orders.ts:applyDiscount", "callee": "utils.ts:round" },
+  { "caller": "utils.ts:format", "callee": "utils.ts:round" },
+  { "caller": "report.ts:printReport", "callee": "report.ts:format" }
+]

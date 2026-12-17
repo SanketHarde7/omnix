@@ -1,0 +1,15 @@
+{
+  "name": "omnix",
+  "version": "0.1.0",
+  "description": "Code intelligence and call graph analysis toolkit",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}
